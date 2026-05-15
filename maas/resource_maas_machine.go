@@ -257,7 +257,8 @@ func resourceMAASMachine() *schema.Resource {
 }
 
 func resourceMachineCreate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
-	client := meta.(*ClientConfig).Client
+	cfg := meta.(*ClientConfig)
+	client := cfg.Client
 
 	powerType := d.Get("power_type").(string)
 	pxeMacAddress, hasPxe := d.GetOk("pxe_mac_address")
@@ -272,7 +273,7 @@ func resourceMachineCreate(ctx context.Context, d *schema.ResourceData, meta any
 		return diag.FromErr(err)
 	}
 
-	machine, err := client.Machines.Create(getMachineCreateParams(d), powerParams)
+	machine, err := createOrAdoptMachine(d, cfg, powerParams)
 	if err != nil {
 		return diag.FromErr(err)
 	}
