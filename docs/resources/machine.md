@@ -120,6 +120,7 @@ resource "maas_machine" "ipmi_machine" {
 ### Optional
 
 - `architecture` (String) The architecture type of the machine. Defaults to `amd64/generic`.
+- `commission` (Boolean) Whether to trigger commissioning after creating (or recommissioning during update) the machine. Set to false to register the machine without waiting for the multi-minute commission cycle (caller drives commissioning externally via the API or `maas commission`). When false, the machine ends up in `New` state and must be commissioned before it can be deployed. Defaults to true.
 - `commissioning_scripts` (List of String) Commissioning script names and tags to be run. By default all custom commissioning scripts are run. Built-in commissioning scripts always run. Selecting 'update_firmware' or 'configure_hba' will run firmware updates or configure HBA's on matching machines.
 - `domain` (String) The domain of the machine. This is computed if it's not set.
 - `hostname` (String) The machine hostname. This is computed if it's not set.
