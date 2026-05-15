@@ -61,6 +61,7 @@ func Provider() *schema.Provider {
 			"maas_vm_host":                    resourceMAASVMHost(),
 			"maas_vm_host_machine":            resourceMAASVMHostMachine(),
 			"maas_machine":                    resourceMAASMachine(),
+			"maas_machine_tag":                resourceMAASMachineTag(),
 			"maas_network_interface_bridge":   resourceMAASNetworkInterfaceBridge(),
 			"maas_network_interface_bond":     resourceMAASNetworkInterfaceBond(),
 			"maas_network_interface_physical": resourceMAASNetworkInterfacePhysical(),
