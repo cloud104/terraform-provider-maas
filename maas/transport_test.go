@@ -59,12 +59,8 @@ func (f *fakeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}, nil
 }
 
-func newTestTransport(base http.RoundTripper) *retryingTransport {
-	t := newRetryingTransport(base)
-	t.baseDelay = time.Millisecond
-	t.maxDelay = 5 * time.Millisecond
-
-	return t
+func newTestTransport(base http.RoundTripper) http.RoundTripper {
+	return newRetryingTransportWithOpts(base, 4, time.Millisecond, 5*time.Millisecond)
 }
 
 func TestRetryingTransport_RetriesECONNRESET(t *testing.T) {
@@ -151,9 +147,7 @@ func TestRetryingTransport_RespectsContextCancelBetweenAttempts(t *testing.T) {
 	fake := &fakeTransport{steps: []fakeStep{
 		{err: syscall.ECONNRESET},
 	}}
-	tr := newTestTransport(fake)
-	tr.baseDelay = 50 * time.Millisecond
-	tr.maxDelay = 1 * time.Second
+	tr := newRetryingTransportWithOpts(fake, 4, 50*time.Millisecond, 1*time.Second)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	req, _ := http.NewRequestWithContext(ctx, "GET", "http://example/", nil)

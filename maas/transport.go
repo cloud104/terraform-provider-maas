@@ -1,114 +1,74 @@
 package maas
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
-	"log"
-	"math/rand"
 	"net"
 	"net/http"
 	"syscall"
 	"time"
+
+	"github.com/hashicorp/go-retryablehttp"
 )
 
-// retryingTransport wraps an http.RoundTripper and retries only on
-// transport-level errors where we are confident the request never reached
-// application code on the server (connection reset, EOF, i/o timeout, TLS
-// handshake timeout).
+const (
+	retryMaxAttempts = 4 // 1 initial + 4 retries = 5 total
+	retryWaitMin     = 1 * time.Second
+	retryWaitMax     = 30 * time.Second
+)
+
+// newRetryingTransport returns an http.RoundTripper that wraps base with
+// retry-on-transport-error semantics, delegating to hashicorp/go-retryablehttp
+// for body replay, exponential backoff, and jitter.
 //
-// It deliberately does NOT retry on 5xx responses: the MAAS server may have
-// already accepted and processed the request before returning 5xx, and
-// retrying a POST in that state would create duplicates. The MAC-conflict
-// recovery path (mac_conflict.go) handles the duplicate-create case that
-// arises when 5xx-or-similar truncations slip through.
-type retryingTransport struct {
-	base        http.RoundTripper
-	maxAttempts int
-	baseDelay   time.Duration
-	maxDelay    time.Duration
-	rnd         *rand.Rand
+// Retry policy (see checkRetryTransportOnly) intentionally diverges from
+// retryablehttp.DefaultRetryPolicy:
+//   - never retries on 5xx responses (the MAAS server may have already
+//     processed the request before returning 5xx; replaying a POST would
+//     create duplicates — the MAC-conflict recovery path in mac_conflict.go
+//     handles the duplicate-create case)
+//   - never retries on context.Canceled / context.DeadlineExceeded
+func newRetryingTransport(base http.RoundTripper) http.RoundTripper {
+	return newRetryingTransportWithOpts(base, retryMaxAttempts, retryWaitMin, retryWaitMax)
 }
 
-func newRetryingTransport(base http.RoundTripper) *retryingTransport {
+// newRetryingTransportWithOpts is the test seam — production code uses
+// newRetryingTransport with the package defaults.
+func newRetryingTransportWithOpts(base http.RoundTripper, maxRetries int, waitMin, waitMax time.Duration) http.RoundTripper {
 	if base == nil {
 		base = http.DefaultTransport
 	}
 
-	return &retryingTransport{
-		base:        base,
-		maxAttempts: 5,
-		baseDelay:   1 * time.Second,
-		maxDelay:    30 * time.Second,
-		rnd:         rand.New(rand.NewSource(time.Now().UnixNano())),
-	}
+	rc := retryablehttp.NewClient()
+	rc.HTTPClient.Transport = base
+	rc.RetryMax = maxRetries
+	rc.RetryWaitMin = waitMin
+	rc.RetryWaitMax = waitMax
+	rc.Logger = nil // gomaasapi already logs; avoid duplicate noise
+	rc.CheckRetry = checkRetryTransportOnly
+	rc.Backoff = retryablehttp.DefaultBackoff
+
+	return rc.StandardClient().Transport
 }
 
-func (t *retryingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	// Buffer the body once so we can replay it on retries. gomaasapi already
-	// buffers POST bodies internally, but a future caller could pass an
-	// io.Reader-backed body; buffering here is cheap insurance.
-	var bodyBytes []byte
-
-	if req.Body != nil {
-		b, err := io.ReadAll(req.Body)
-		_ = req.Body.Close()
-
-		if err != nil {
-			return nil, err
-		}
-
-		bodyBytes = b
+// checkRetryTransportOnly retries only on transport-level errors where we are
+// confident the request never reached application code on the server.
+func checkRetryTransportOnly(ctx context.Context, resp *http.Response, err error) (bool, error) {
+	if ctx.Err() != nil {
+		return false, ctx.Err()
 	}
 
-	var (
-		resp    *http.Response
-		lastErr error
-	)
-
-	for attempt := 0; attempt < t.maxAttempts; attempt++ {
-		if bodyBytes != nil {
-			req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
-		}
-
-		resp, lastErr = t.base.RoundTrip(req)
-		if lastErr == nil {
-			return resp, nil
-		}
-
-		if !isRetryableTransportError(lastErr) {
-			return resp, lastErr
-		}
-
-		if attempt == t.maxAttempts-1 {
-			break
-		}
-
-		delay := t.backoff(attempt)
-		log.Printf("[DEBUG] retrying transport error (attempt %d/%d after %s): %v", attempt+1, t.maxAttempts, delay, lastErr)
-
-		select {
-		case <-req.Context().Done():
-			return nil, req.Context().Err()
-		case <-time.After(delay):
-		}
+	if err == nil {
+		// resp present: never retry based on status code (5xx hazard).
+		return false, nil
 	}
 
-	return resp, lastErr
-}
-
-// backoff returns the wait duration before attempt `attempt+1`.
-// Exponential: baseDelay * 2^attempt, capped at maxDelay, with ±20% jitter.
-func (t *retryingTransport) backoff(attempt int) time.Duration {
-	d := t.baseDelay << attempt
-	if d <= 0 || d > t.maxDelay {
-		d = t.maxDelay
+	if isRetryableTransportError(err) {
+		return true, nil
 	}
 
-	jitter := 0.8 + 0.4*t.rnd.Float64()
-
-	return time.Duration(float64(d) * jitter)
+	return false, err
 }
 
 // isRetryableTransportError reports whether err is a transport-level error
