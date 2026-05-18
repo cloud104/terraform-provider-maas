@@ -6,8 +6,10 @@ import (
 	"regexp"
 	"testing"
 
+	"terraform-provider-maas/maas"
 	"terraform-provider-maas/maas/testutils"
 
+	"github.com/canonical/gomaasclient/entity"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/resource"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
@@ -130,4 +132,136 @@ resource "maas_machine" "test" {
   hostname = "ipmiTestMachineNoPxe"
 }
 `, ipAddress)
+}
+
+// TestAccResourceMAASMachine_CommissionFalse exercises the `commission = false`
+// escape hatch (Task 3). With power_type=manual no real BMC is needed; with
+// commission=false the provider must NOT trigger commissioning and the
+// machine must remain in `New` status. Then a config update flipping
+// commission=true should run commissioning during Update.
+func TestAccResourceMAASMachine_CommissionFalse(t *testing.T) {
+	hostname := acctest.RandomWithPrefix("tf-ci-nocomm")
+	mac := testutils.RandomMAC()
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:     func() { testutils.PreCheck(t, nil) },
+		Providers:    testutils.TestAccProviders,
+		CheckDestroy: func(s *terraform.State) error { return nil },
+		ErrorCheck:   func(err error) error { return err },
+		Steps: []resource.TestStep{
+			{
+				Config: testAccMAASMachineCommissionFalse(hostname, mac),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("maas_machine.test", "commission", "false"),
+					resource.TestCheckResourceAttr("maas_machine.test", "power_type", "manual"),
+					resource.TestCheckResourceAttr("maas_machine.test", "pxe_mac_address", mac),
+					testAccCheckMAASMachineStatus("maas_machine.test", "New"),
+				),
+			},
+		},
+	})
+}
+
+// testAccCheckMAASMachineStatus reads the machine via the API and asserts
+// its current status name matches the expected value. Used to verify
+// commission=false did not advance the machine past New.
+func testAccCheckMAASMachineStatus(rn, expectedStatus string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		rs, ok := s.RootModule().Resources[rn]
+		if !ok {
+			return fmt.Errorf("resource not found: %s", rn)
+		}
+
+		if rs.Primary.ID == "" {
+			return fmt.Errorf("resource id not set")
+		}
+
+		conn := testutils.TestAccProvider.Meta().(*maas.ClientConfig).Client
+
+		m, err := conn.Machine.Get(rs.Primary.ID)
+		if err != nil {
+			return fmt.Errorf("error getting machine %s: %w", rs.Primary.ID, err)
+		}
+
+		if m.StatusName != expectedStatus {
+			return fmt.Errorf("machine %s: expected status %q, got %q", rs.Primary.ID, expectedStatus, m.StatusName)
+		}
+
+		return nil
+	}
+}
+
+func testAccMAASMachineCommissionFalse(hostname, mac string) string {
+	return fmt.Sprintf(`
+resource "maas_machine" "test" {
+  power_type       = "manual"
+  power_parameters = "{}"
+  pxe_mac_address  = %q
+  hostname         = %q
+  commission       = false
+}
+`, mac, hostname)
+}
+
+// TestAccResourceMAASMachine_AdoptByMAC simulates the post-create-drop
+// scenario: a machine was created in MAAS by a prior (failed) terraform
+// apply, then the next apply runs without prior state. The provider must
+// adopt the existing machine by MAC instead of failing with 400 "MAC
+// already in use".
+//
+// Setup: pre-create a machine via the gomaasclient directly (mimicking
+// the dropped prior run). Then run terraform apply with the same PXE MAC
+// — assert the resource ID equals the pre-existing system_id (adopt),
+// not a new system_id (create).
+func TestAccResourceMAASMachine_AdoptByMAC(t *testing.T) {
+	hostname := acctest.RandomWithPrefix("tf-adopt")
+	mac := testutils.RandomMAC()
+
+	var preExistingSystemID string
+
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			testutils.PreCheck(t, nil)
+			// Seed the machine via the API before terraform apply.
+			conn := testutils.TestAccProvider.Meta().(*maas.ClientConfig).Client
+			commission := false
+			m, err := conn.Machines.Create(&entity.MachineCreateParams{
+				PowerType:    "manual",
+				Architecture: "amd64/generic",
+				MACAddresses: []string{mac},
+				Hostname:     hostname,
+				Commission:   &commission,
+			}, map[string]any{})
+			if err != nil {
+				t.Fatalf("seed Machines.Create: %v", err)
+			}
+
+			preExistingSystemID = m.SystemID
+			t.Cleanup(func() {
+				_ = conn.Machine.Delete(preExistingSystemID)
+			})
+		},
+		Providers:    testutils.TestAccProviders,
+		CheckDestroy: func(s *terraform.State) error { return nil },
+		ErrorCheck:   func(err error) error { return err },
+		Steps: []resource.TestStep{
+			{
+				Config: testAccMAASMachineCommissionFalse(hostname, mac),
+				Check: resource.ComposeTestCheckFunc(
+					func(s *terraform.State) error {
+						rs, ok := s.RootModule().Resources["maas_machine.test"]
+						if !ok {
+							return fmt.Errorf("resource not found: maas_machine.test")
+						}
+
+						if rs.Primary.ID != preExistingSystemID {
+							return fmt.Errorf("expected adoption: state ID %q ≠ pre-existing system_id %q", rs.Primary.ID, preExistingSystemID)
+						}
+
+						return nil
+					},
+				),
+			},
+		},
+	})
 }

@@ -61,6 +61,7 @@ func Provider() *schema.Provider {
 			"maas_vm_host":                    resourceMAASVMHost(),
 			"maas_vm_host_machine":            resourceMAASVMHostMachine(),
 			"maas_machine":                    resourceMAASMachine(),
+			"maas_machine_tag":                resourceMAASMachineTag(),
 			"maas_network_interface_bridge":   resourceMAASNetworkInterfaceBridge(),
 			"maas_network_interface_bond":     resourceMAASNetworkInterfaceBond(),
 			"maas_network_interface_physical": resourceMAASNetworkInterfacePhysical(),
@@ -117,6 +118,7 @@ type ClientConfig struct {
 	Client             *client.Client
 	InstallationMethod string
 	MAASVersion        string
+	AuthedUsername     string
 }
 
 func providerConfigure(ctx context.Context, d *schema.ResourceData) (any, diag.Diagnostics) {
@@ -163,5 +165,23 @@ func providerConfigure(ctx context.Context, d *schema.ResourceData) (any, diag.D
 		return nil, diags
 	}
 
-	return &ClientConfig{Client: c, InstallationMethod: d.Get("installation_method").(string), MAASVersion: v.Version}, diags
+	// Cache the authed username once at configure time so the adopt-by-MAC
+	// path doesn't pay a /users/whoami round trip on every Create.
+	authedUser, err := resolveAuthedUser(c)
+	if err != nil {
+		diags = append(diags, diag.Diagnostic{
+			Severity: diag.Error,
+			Summary:  "Unable to resolve MAAS authed user",
+			Detail:   fmt.Sprintf("whoami failed: %s", err),
+		})
+
+		return nil, diags
+	}
+
+	return &ClientConfig{
+		Client:             c,
+		InstallationMethod: d.Get("installation_method").(string),
+		MAASVersion:        v.Version,
+		AuthedUsername:     authedUser,
+	}, diags
 }

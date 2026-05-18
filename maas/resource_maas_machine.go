@@ -119,6 +119,12 @@ func resourceMAASMachine() *schema.Resource {
 					},
 				},
 			},
+			"commission": {
+				Type:        schema.TypeBool,
+				Optional:    true,
+				Default:     true,
+				Description: "Whether to trigger commissioning after creating (or recommissioning during update) the machine. Set to false to register the machine without waiting for the multi-minute commission cycle (caller drives commissioning externally via the API or `maas commission`). When false, the machine ends up in `New` state and must be commissioned before it can be deployed. Defaults to true.",
+			},
 			"commissioning_scripts": {
 				Type:        schema.TypeList,
 				Optional:    true,
@@ -257,7 +263,8 @@ func resourceMAASMachine() *schema.Resource {
 }
 
 func resourceMachineCreate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
-	client := meta.(*ClientConfig).Client
+	cfg := meta.(*ClientConfig)
+	client := cfg.Client
 
 	powerType := d.Get("power_type").(string)
 	pxeMacAddress, hasPxe := d.GetOk("pxe_mac_address")
@@ -272,9 +279,18 @@ func resourceMachineCreate(ctx context.Context, d *schema.ResourceData, meta any
 		return diag.FromErr(err)
 	}
 
-	machine, err := client.Machines.Create(getMachineCreateParams(d), powerParams)
+	machine, err := createOrAdoptMachine(d, cfg, powerParams)
 	if err != nil {
 		return diag.FromErr(err)
+	}
+
+	// Save Id before commissioning so a dropped response on Commission()
+	// leaves Terraform with a state pointer that Read can reconcile from.
+	d.SetId(machine.SystemID)
+
+	if !d.Get("commission").(bool) {
+		log.Printf("[INFO] commission=false; skipping commissioning for machine %s", machine.SystemID)
+		return resourceMachineRead(ctx, d, meta)
 	}
 
 	commissionedMachine, err := client.Machine.Commission(machine.SystemID, getMachineCommissionParams(d))
@@ -288,9 +304,6 @@ func resourceMachineCreate(ctx context.Context, d *schema.ResourceData, meta any
 
 		return diag.FromErr(err)
 	}
-
-	// Save Id
-	d.SetId(machine.SystemID)
 
 	// Wait for machine to be ready
 	_, err = waitForMachineStatus(ctx, client, commissionedMachine.SystemID, []string{"Commissioning", "Testing"}, []string{"Ready"}, d.Timeout(schema.TimeoutCreate))
@@ -370,7 +383,7 @@ func resourceMachineUpdate(ctx context.Context, d *schema.ResourceData, meta any
 	}
 
 	// One of the below cases is a special case for when machine is in "New" state. A user has imported this machine into Terraform and it needs to be commissioned to get to "Ready" state. Power parameters are assuming to be empty in the state at this point.
-	if scriptsHaveChanged || (powerParamsHaveChanged && machine.StatusName == "New") {
+	if d.Get("commission").(bool) && (scriptsHaveChanged || (powerParamsHaveChanged && machine.StatusName == "New")) {
 		machine, err = client.Machine.Commission(machine.SystemID, getMachineCommissionParams(d))
 		if err != nil {
 			return diag.FromErr(err)
